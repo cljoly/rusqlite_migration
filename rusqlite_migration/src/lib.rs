@@ -22,7 +22,7 @@ use std::borrow::Cow;
 use std::fmt::Display;
 
 use log::{debug, info, trace, warn};
-use rusqlite::{Connection, Transaction};
+use rusqlite::{Connection, Transaction, TransactionBehavior};
 
 #[cfg(feature = "from-directory")]
 use include_dir::Dir;
@@ -617,16 +617,13 @@ impl<'m> Migrations<'m> {
     /// All versions are db versions
     fn goto_up(
         &self,
-        conn: &mut Connection,
+        tx: Transaction,
         current_version: usize,
         target_version: usize,
     ) -> Result<()> {
         debug_assert!(current_version <= target_version);
         debug_assert!(target_version <= self.ms.len());
 
-        trace!("start migration transaction");
-
-        let tx = conn.transaction()?;
         {
             let mut fk_check = FKCheck::new();
             for v in current_version..target_version {
@@ -657,7 +654,7 @@ impl<'m> Migrations<'m> {
     /// All versions are db versions
     fn goto_down(
         &self,
-        conn: &mut Connection,
+        tx: Transaction,
         current_version: usize,
         target_version: usize,
     ) -> Result<()> {
@@ -679,8 +676,6 @@ impl<'m> Migrations<'m> {
             ));
         }
 
-        trace!("start migration transaction");
-        let tx = conn.transaction()?;
         {
             let mut fk_check = FKCheck::new();
             for v in (target_version..current_version).rev() {
@@ -711,7 +706,16 @@ impl<'m> Migrations<'m> {
 
     /// Go to a given db version
     fn goto(&self, conn: &mut Connection, target_db_version: usize) -> Result<()> {
-        let current_version = user_version(conn)?;
+        if user_version(conn)? == target_db_version {
+            debug!("no migration to run, db already up to date");
+            return Ok(()); // return directly, so the migration message is not printed
+        }
+
+        // Another connection may be migrating this database right now. Only the version read once we
+        // hold the write lock is guaranteed not to change until we commit.
+        trace!("start migration transaction");
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let current_version = user_version(&tx)?;
 
         let res = match target_db_version.cmp(&current_version) {
             Ordering::Less => {
@@ -723,17 +727,17 @@ impl<'m> Migrations<'m> {
                 debug!(
                     "rollback to older version requested, target_db_version: {target_db_version}, current_version: {current_version}",
                 );
-                self.goto_down(conn, current_version, target_db_version)
+                self.goto_down(tx, current_version, target_db_version)
             }
             Ordering::Equal => {
-                debug!("no migration to run, db already up to date");
-                return Ok(()); // return directly, so the migration message is not printed
+                debug!("no migration to run, another connection just ran them");
+                return Ok(());
             }
             Ordering::Greater => {
                 debug!(
                     "some migrations to run, target: {target_db_version}, current: {current_version}"
                 );
-                self.goto_up(conn, current_version, target_db_version)
+                self.goto_up(tx, current_version, target_db_version)
             }
         };
 
@@ -804,13 +808,12 @@ impl<'m> Migrations<'m> {
     ///
     /// # Transaction Behavior
     ///
-    /// Since rusqlite 0.33, a [default transaction behavior][default_behavior] can be set. For
-    /// now, when applying migrations, this setting will be respected.
-    ///
-    /// Please note that future minor versions of rusqlite_migration might decide to ignore the
-    /// setting and to instead use any transaction behavior deemed most appropriate.  You can read
-    /// more in the [corresponding page of the SQLite documentation][sqlite_doc].
-    ///
+    /// Migrations are applied in an immediate transaction, regardless of the
+    /// [default transaction behavior][default_behavior] of the connection. If several connections
+    /// migrate the same database at the same time, one of them applies the migrations. The others
+    /// wait for it, within the limits of their [busy timeout][Connection::busy_timeout], and then
+    /// find out that there is nothing left to do. You can read more in the
+    /// [corresponding page of the SQLite documentation][sqlite_doc].
     ///
     /// [default_behavior]: https://github.com/rusqlite/rusqlite/pull/1532
     /// [sqlite_doc]: https://sqlite.org/lang_transaction.html

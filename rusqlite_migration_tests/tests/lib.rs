@@ -13,6 +13,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+mod concurrent_test;
 mod from_directory_test;
 mod integration_test;
 mod migrations_builder_from_iterator_test;
